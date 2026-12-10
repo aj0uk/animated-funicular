@@ -1,51 +1,57 @@
-name: Pilot DAST Scan
+name: App DAST Scan
 
 on:
   pull_request:
     types: [opened, synchronize, reopened]
-  workflow_dispatch: # Lets you click "Run workflow" manually in the UI on Monday
+  workflow_dispatch:
 
-# Cancel older runs on the same PR branch
-concurrency:
-  group: caller-dast-${{ github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
+  security-events: write
+  id-token: write # Needed only if using Pattern 3 (entra-oidc)
 
 jobs:
-  # ------------------------------------------------------------------------
-  # OPTION A: Direct Call (Target URL already exists in vars.DAST_TARGET_URL)
-  # ------------------------------------------------------------------------
-  run-baseline-dast:
-    permissions:
-      contents: read
-      security-events: write
-    # Note: 'uses' goes directly under the job name (no 'runs-on' or 'steps' allowed here)
+  # ========================================================================
+  # PATTERN 1: Public / Unauthenticated Web App or Docs Site
+  # ========================================================================
+  dast-public:
     uses: your-org/security-workflows/.github/workflows/pr-dast-gate.yml@v1
     with:
-      target_url: ${{ vars.DAST_TARGET_URL }}
-    secrets:
-      auth_header: ${{ secrets.DAST_AUTH_HEADER }}
+      target_url: "https://public-web.staging.example.com"
+      auth_mode: "none"
 
-  # ------------------------------------------------------------------------
-  # OPTION B: Stage/Deploy First, Then Call Central DAST (Delete if unused)
-  # ------------------------------------------------------------------------
-  # deploy-preview:
-  #   runs-on: ubuntu-latest
-  #   outputs:
-  #     preview_url: ${{ steps.deploy.outputs.url }}
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - id: deploy
-  #       run: |
-  #         # Your repo's existing preview deploy step outputs the dynamic URL
-  #         echo "url=https://pr-${{ github.event.number }}.staging.example.com" >> "$GITHUB_OUTPUT"
-  #
-  # scan-preview:
-  #   needs: deploy-preview
-  #   permissions:
-  #     contents: read
-  #     security-events: write
-  #   uses: your-org/security-workflows/.github/workflows/pr-dast-gate.yml@v1
-  #   with:
-  #     target_url: ${{ needs.deploy-preview.outputs.preview_url }}
-  #   secrets:
-  #     auth_header: ${{ secrets.DAST_AUTH_HEADER }}
+  # ========================================================================
+  # PATTERN 2: Static API Key, Basic Auth, or Custom Repo-Minted Token
+  # ========================================================================
+  dast-static-key:
+    uses: your-org/security-workflows/.github/workflows/pr-dast-gate.yml@v1
+    with:
+      target_url: "https://partner-api.staging.example.com"
+      auth_mode: "static"
+    secrets:
+      # Pass ANY full header format: "X-API-Key: abc" or "Authorization: Bearer xyz"
+      static_auth_header: ${{ secrets.STAGING_API_KEY_HEADER }}
+
+  # ========================================================================
+  # PATTERN 3: Entra ID Protected API, SPA Backend, or Azure EasyAuth App
+  # (Recommended: Zero secrets or passwords stored in GitHub!)
+  # ========================================================================
+  dast-entra-oidc:
+    uses: your-org/security-workflows/.github/workflows/pr-dast-gate.yml@v1
+    with:
+      target_url: "https://orders-api.staging.example.com"
+      auth_mode: "entra-oidc"
+      entra_scope: "api://orders-api-staging/.default"
+
+  # ========================================================================
+  # PATTERN 4: Legacy Server-Rendered Web App (Entra Browser Cookie + TOTP)
+  # ========================================================================
+  dast-entra-cookie:
+    uses: your-org/security-workflows/.github/workflows/pr-dast-gate.yml@v1
+    with:
+      target_url: "https://backoffice-portal.staging.example.com"
+      auth_mode: "entra-browser"
+    secrets:
+      entra_browser_user: ${{ secrets.DAST_TEST_UPN }}
+      entra_browser_pass: ${{ secrets.DAST_TEST_PASSWORD }}
+      entra_browser_totp_secret: ${{ secrets.DAST_TEST_TOTP_BASE32 }}
