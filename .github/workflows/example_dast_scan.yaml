@@ -1,0 +1,51 @@
+name: Pilot DAST Scan
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch: # Lets you click "Run workflow" manually in the UI on Monday
+
+# Cancel older runs on the same PR branch
+concurrency:
+  group: caller-dast-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ------------------------------------------------------------------------
+  # OPTION A: Direct Call (Target URL already exists in vars.DAST_TARGET_URL)
+  # ------------------------------------------------------------------------
+  run-baseline-dast:
+    permissions:
+      contents: read
+      security-events: write
+    # Note: 'uses' goes directly under the job name (no 'runs-on' or 'steps' allowed here)
+    uses: your-org/security-workflows/.github/workflows/pr-dast-gate.yml@v1
+    with:
+      target_url: ${{ vars.DAST_TARGET_URL }}
+    secrets:
+      auth_header: ${{ secrets.DAST_AUTH_HEADER }}
+
+  # ------------------------------------------------------------------------
+  # OPTION B: Stage/Deploy First, Then Call Central DAST (Delete if unused)
+  # ------------------------------------------------------------------------
+  # deploy-preview:
+  #   runs-on: ubuntu-latest
+  #   outputs:
+  #     preview_url: ${{ steps.deploy.outputs.url }}
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - id: deploy
+  #       run: |
+  #         # Your repo's existing preview deploy step outputs the dynamic URL
+  #         echo "url=https://pr-${{ github.event.number }}.staging.example.com" >> "$GITHUB_OUTPUT"
+  #
+  # scan-preview:
+  #   needs: deploy-preview
+  #   permissions:
+  #     contents: read
+  #     security-events: write
+  #   uses: your-org/security-workflows/.github/workflows/pr-dast-gate.yml@v1
+  #   with:
+  #     target_url: ${{ needs.deploy-preview.outputs.preview_url }}
+  #   secrets:
+  #     auth_header: ${{ secrets.DAST_AUTH_HEADER }}
