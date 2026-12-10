@@ -4,6 +4,17 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   merge_group:
+  # Adding workflow_call lets pilot repos call this explicitly before turning on Org Rulesets
+  workflow_call:
+    inputs:
+      target_url:
+        description: "Explicit URL passed by caller workflow (overrides vars.DAST_TARGET_URL)"
+        required: false
+        type: string
+    secrets:
+      auth_header:
+        description: "Optional Authorization header value"
+        required: false
 
 # Cancel superseded runs immediately when a developer pushes rapid commits
 concurrency:
