@@ -1,0 +1,180 @@
+name: Central DAST Baseline
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  merge_group:
+  workflow_call:
+    inputs:
+      target_url:
+        description: "Target URL to scan (overrides vars.DAST_TARGET_URL)"
+        required: false
+        type: string
+      auth_mode:
+        description: "Auth strategy: none | static | entra-oidc | entra-browser"
+        required: false
+        type: string
+      entra_scope:
+        description: "Entra API/EasyAuth scope (e.g. api://my-app/.default) for entra-oidc"
+        required: false
+        type: string
+    secrets:
+      static_auth_header:
+        description: "Full header for 'static' mode (e.g. 'Authorization: Bearer xxx')"
+        required: false
+      entra_browser_user:
+        description: "Test user UPN for 'entra-browser' mode"
+        required: false
+      entra_browser_pass:
+        description: "Test user password for 'entra-browser' mode"
+        required: false
+      entra_browser_totp_secret:
+        description: "Optional Base32 TOTP MFA secret for 'entra-browser' mode"
+        required: false
+
+# Cancel superseded runs immediately when a developer pushes rapid commits
+concurrency:
+  group: dast-baseline-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  security-events: write
+  id-token: write # Required by resolve-auth when auth_mode == 'entra-oidc'
+
+jobs:
+  dast-baseline:
+    name: Nuclei Baseline Audit
+    # Do not trigger against PRs inside the central security-workflows repo itself
+    if: github.repository != 'your-org/security-workflows'
+    runs-on: ubuntu-latest # Swap to internal runner group if targets sit on a private VPC
+    timeout-minutes: 6     # Hard ceiling against hung target servers
+
+    env:
+      RESOLVED_URL: ${{ inputs.target_url || vars.DAST_TARGET_URL }}
+      RESOLVED_AUTH_MODE: ${{ inputs.auth_mode || vars.DAST_AUTH_MODE || 'none' }}
+      RESOLVED_ENTRA_SCOPE: ${{ inputs.entra_scope || vars.DAST_ENTRA_SCOPE }}
+
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check for docs-only changes
+        id: changes
+        if: github.event_name == 'pull_request'
+        run: |
+          CHANGED=$(git diff --name-only HEAD~1 HEAD || echo "all")
+          NON_DOCS=$(echo "$CHANGED" | grep -Ev '(\.md$|^docs/|^\.gitignore$|LICENSE)' || true)
+          if [ -z "$NON_DOCS" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Docs-only PR detected; skipping DAST baseline scan."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate target reachability
+        id: config
+        if: steps.changes.outputs.skip != 'true'
+        run: |
+          if [ -z "$RESOLVED_URL" ]; then
+            echo "::warning::DAST_TARGET_URL is not set. Skipping baseline scan."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Poll up to 45s in case an ephemeral preview container is still warming up
+          for i in {1..9}; do
+            STATUS=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 "$RESOLVED_URL" || echo "000")
+            if [ "$STATUS" != "000" ] && [ "$STATUS" != "502" ] && [ "$STATUS" != "503" ]; then
+              echo "Target reachable (HTTP $STATUS)."
+              echo "ready=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "::warning::Target $RESOLVED_URL did not respond within 45s (last status: $STATUS). Skipping scan."
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Authentication & Verify IdP Pre-Flight
+        id: auth
+        if: steps.changes.outputs.skip != 'true' && steps.config.outputs.ready == 'true'
+        uses: your-org/security-workflows/.github/actions/resolve-auth@v1
+        with:
+          target_url: ${{ env.RESOLVED_URL }}
+          auth_mode: ${{ env.RESOLVED_AUTH_MODE }}
+          entra_client_id: ${{ vars.ORG_DAST_ENTRA_CLIENT_ID }}
+          entra_tenant_id: ${{ vars.ORG_DAST_ENTRA_TENANT_ID }}
+          entra_scope: ${{ env.RESOLVED_ENTRA_SCOPE }}
+          static_auth_header: ${{ secrets.static_auth_header || secrets.DAST_AUTH_HEADER }}
+          entra_browser_user: ${{ secrets.entra_browser_user || secrets.DAST_ENTRA_USER }}
+          entra_browser_pass: ${{ secrets.entra_browser_pass || secrets.DAST_ENTRA_PASS }}
+          entra_browser_totp_secret: ${{ secrets.entra_browser_totp_secret || secrets.DAST_ENTRA_TOTP }}
+
+      - name: Install Nuclei CLI
+        if: steps.auth.outputs.auth_valid == 'true'
+        uses: projectdiscovery/nuclei-action@v3
+        with:
+          version: v3.10.0
+          install-only: true
+          cache: true
+
+      - name: Run Non-Intrusive Baseline Audit
+        if: steps.auth.outputs.auth_valid == 'true'
+        env:
+          ACTIVE_HEADER: ${{ steps.auth.outputs.auth_header }}
+        run: |
+          START_TS=$(date +%s)
+
+          AUTH_ARGS=()
+          [ -n "$ACTIVE_HEADER" ] && AUTH_ARGS=(-H "$ACTIVE_HEADER")
+
+          CUSTOM_ARGS=()
+          [ -d ".nuclei-templates" ] && CUSTOM_ARGS=(-t .nuclei-templates/)
+
+          # -ni (-no-interactsh) enforces zero external OAST egress and skips blind OOB templates
+          nuclei -u "$RESOLVED_URL" \
+            -ni \
+            -severity critical,high \
+            -t http/exposures/ \
+            -t http/misconfiguration/ \
+            "${CUSTOM_ARGS[@]}" \
+            "${AUTH_ARGS[@]}" \
+            -rl 25 \
+            -timeout 5 \
+            -retries 1 \
+            -omit-raw \
+            -sarif-export nuclei-baseline.sarif \
+            -jsonl -o findings-baseline.jsonl
+
+          END_TS=$(date +%s)
+          DURATION=$((END_TS - START_TS))
+          COUNT=0
+          [ -s findings-baseline.jsonl ] && COUNT=$(wc -l < findings-baseline.jsonl | tr -d ' ')
+
+          {
+            echo "### DAST Baseline Telemetry"
+            echo "| Metric | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Target** | \`$RESOLVED_URL\` |"
+            echo "| **Auth Strategy** | \`$RESOLVED_AUTH_MODE\` |"
+            echo "| **Scan Duration** | ${DURATION}s |"
+            echo "| **Critical/High Findings** | **${COUNT}** |"
+            echo "| **External OAST (\`Interactsh\`)** | Disabled (\`-ni\`) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Audit-only mode: exits 0 so builds are not blocked during baseline rollout.
+          # Uncomment below if/when hard PR blocking is approved:
+          # if [ "$COUNT" -gt 0 ]; then
+          #   echo "::error::${COUNT} Critical/High DAST finding(s) detected. Check the Security tab."
+          #   exit 1
+          # fi
+
+      - name: Upload Baseline SARIF to GitHub Security Tab
+        if: always() && hashFiles('nuclei-baseline.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: nuclei-baseline.sarif
+          category: nuclei-dast-baseline
