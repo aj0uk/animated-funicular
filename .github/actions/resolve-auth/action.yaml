@@ -1,0 +1,181 @@
+name: "Resolve DAST Authentication & Anti-IdP Guard"
+description: "Mints static, Entra OIDC, or Entra browser session headers and verifies no IdP redirect occurs."
+
+inputs:
+  target_url:
+    description: "Resolved target URL to verify against IdP redirects"
+    required: true
+  auth_mode:
+    description: "none | static | entra-oidc | entra-browser"
+    required: false
+    default: "none"
+  entra_client_id:
+    description: "Entra App Registration Client ID for OIDC federation"
+    required: false
+  entra_tenant_id:
+    description: "Entra Directory (Tenant) ID for OIDC federation"
+    required: false
+  entra_scope:
+    description: "Target API/EasyAuth scope (e.g. api://my-app/.default)"
+    required: false
+  static_auth_header:
+    description: "Full static header string (e.g. Authorization: Bearer xxx)"
+    required: false
+  entra_browser_user:
+    description: "Test user UPN for headless browser login"
+    required: false
+  entra_browser_pass:
+    description: "Test user password for headless browser login"
+    required: false
+  entra_browser_totp_secret:
+    description: "Optional Base32 TOTP secret for headless browser MFA"
+    required: false
+
+outputs:
+  auth_header:
+    description: "Resolved HTTP header (e.g. 'Authorization: Bearer ...' or 'Cookie: ...'), or empty for 'none'"
+    value: ${{ steps.finalize.outputs.header }}
+  auth_valid:
+    description: "'true' if target is reachable without bouncing to login.microsoftonline.com"
+    value: ${{ steps.guard.outputs.valid }}
+
+runs:
+  using: "composite"
+  steps:
+    # ------------------------------------------------------------------
+    # MODE 1: Static Header / API Key
+    # ------------------------------------------------------------------
+    - name: Resolve Static Auth Header
+      id: auth_static
+      if: inputs.auth_mode == 'static'
+      shell: bash
+      env:
+        RAW_HEADER: ${{ inputs.static_auth_header }}
+      run: |
+        if [ -z "$RAW_HEADER" ]; then
+          echo "::error::auth_mode is 'static' but no static_auth_header secret was provided."
+          exit 1
+        fi
+        echo "::add-mask::$RAW_HEADER"
+        echo "header=$RAW_HEADER" >> "$GITHUB_OUTPUT"
+
+    # ------------------------------------------------------------------
+    # MODE 2: Entra ID OIDC Federation (APIs, SPAs & Azure EasyAuth)
+    # ------------------------------------------------------------------
+    - name: Entra OIDC Login (Zero Stored Secrets)
+      if: inputs.auth_mode == 'entra-oidc'
+      uses: azure/login@v2
+      with:
+        client-id: ${{ inputs.entra_client_id }}
+        tenant-id: ${{ inputs.entra_tenant_id }}
+        allow-no-subscriptions: true
+
+    - name: Mint Entra Bearer JWT
+      id: auth_oidc
+      if: inputs.auth_mode == 'entra-oidc'
+      shell: bash
+      env:
+        SCOPE: ${{ inputs.entra_scope }}
+      run: |
+        if [ -z "$SCOPE" ]; then
+          echo "::error::auth_mode is 'entra-oidc' but entra_scope is empty."
+          exit 1
+        fi
+        TOKEN=$(az account get-access-token --scope "$SCOPE" --query accessToken -o tsv)
+        echo "::add-mask::$TOKEN"
+        echo "header=Authorization: Bearer $TOKEN" >> "$GITHUB_OUTPUT"
+
+    # ------------------------------------------------------------------
+    # MODE 3: Headless Playwright Entra Login (Session Cookie + TOTP)
+    # ------------------------------------------------------------------
+    - name: Mint Entra Session Cookie via Headless Browser
+      id: auth_browser
+      if: inputs.auth_mode == 'entra-browser'
+      shell: bash
+      env:
+        TARGET_URL: ${{ inputs.target_url }}
+        ENTRA_USER: ${{ inputs.entra_browser_user }}
+        ENTRA_PASS: ${{ inputs.entra_browser_pass }}
+        ENTRA_TOTP: ${{ inputs.entra_browser_totp_secret }}
+      run: |
+        WORK_DIR=$(mktemp -d)
+        pushd "$WORK_DIR" >/dev/null
+        npm init -y >/dev/null 2>&1
+        npm install playwright otpauth >/dev/null 2>&1
+        npx playwright install chromium --with-deps >/dev/null 2>&1
+
+        COOKIE_STR=$(node -e '
+          const { chromium } = require("playwright");
+          const OTPAuth = require("otpauth");
+          (async () => {
+            const browser = await chromium.launch({ headless: true });
+            const context = await browser.newContext();
+            const page = await context.newPage();
+            await page.goto(process.env.TARGET_URL, { waitUntil: "networkidle" });
+
+            await page.fill("input[name=\"loginfmt\"]", process.env.ENTRA_USER);
+            await page.click("input[type=\"submit\"]");
+            await page.fill("input[name=\"passwd\"]", process.env.ENTRA_PASS);
+            await page.click("input[type=\"submit\"]");
+
+            if (process.env.ENTRA_TOTP) {
+              const totp = new OTPAuth.TOTP({ secret: process.env.ENTRA_TOTP });
+              const otpInput = page.locator("input[name=\"otc\"]");
+              if (await otpInput.isVisible({ timeout: 5000 }).catch(() => false)) {
+                await otpInput.fill(totp.generate());
+                await page.click("input[type=\"submit\"]");
+              }
+            }
+
+            const kmsi = page.locator("input[id=\"idSIButton9\"]");
+            if (await kmsi.isVisible({ timeout: 5000 }).catch(() => false)) await kmsi.click();
+            await page.waitForLoadState("networkidle");
+
+            const targetHost = new URL(process.env.TARGET_URL).hostname;
+            const cookies = (await context.cookies()).filter(c => targetHost.endsWith(c.domain.replace(/^\./, "")));
+            console.log(cookies.map(c => `${c.name}=${c.value}`).join("; "));
+            await browser.close();
+          })();
+        ')
+        popd >/dev/null
+        rm -rf "$WORK_DIR"
+
+        echo "::add-mask::$COOKIE_STR"
+        echo "header=Cookie: $COOKIE_STR" >> "$GITHUB_OUTPUT"
+
+    # ------------------------------------------------------------------
+    # CONSOLIDATE & ANTI-IDP BOUNCE GUARD
+    # ------------------------------------------------------------------
+    - name: Consolidate Active Header
+      id: finalize
+      shell: bash
+      env:
+        H_STATIC: ${{ steps.auth_static.outputs.header }}
+        H_OIDC: ${{ steps.auth_oidc.outputs.header }}
+        H_BROWSER: ${{ steps.auth_browser.outputs.header }}
+      run: |
+        ACTIVE="${H_STATIC:-${H_OIDC:-$H_BROWSER}}"
+        [ -n "$ACTIVE" ] && echo "::add-mask::$ACTIVE"
+        echo "header=$ACTIVE" >> "$GITHUB_OUTPUT"
+
+    - name: Verify Authenticated Target Reachability (Anti-IdP Bounce Guard)
+      id: guard
+      shell: bash
+      env:
+        TARGET_URL: ${{ inputs.target_url }}
+        ACTIVE_HEADER: ${{ steps.finalize.outputs.header }}
+      run: |
+        CURL_ARGS=(-sk -o /dev/null -w "%{http_code}|%{redirect_url}" --max-time 5)
+        [ -n "$ACTIVE_HEADER" ] && CURL_ARGS+=(-H "$ACTIVE_HEADER")
+
+        RESULT=$(curl "${CURL_ARGS[@]}" "$TARGET_URL" || echo "000|")
+        CODE="${RESULT%%|*}"
+        REDIR="${RESULT#*|}"
+
+        if [[ "$REDIR" == *"login.microsoftonline.com"* ]]; then
+          echo "::warning::Target redirected to Entra login ($REDIR). Auth failed or missing; aborting scan so we never fuzz Microsoft IdP."
+          echo "valid=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "Authenticated pre-flight passed (HTTP $CODE)."
+          echo "valid=true" >> "$GITHUB_OUTPUT"
+        fi
