@@ -1,6 +1,7 @@
 name: Central DAST Discovery & Fuzzing
 
 on:
+  # Allows app repos or a central nightly matrix to invoke this programmatically
   workflow_call:
     inputs:
       target_url:
@@ -16,7 +17,7 @@ on:
         required: false
         type: string
       openapi_path:
-        description: "Optional repo path to OpenAPI/Swagger spec (skips Katana crawl)"
+        description: "Optional repo path or live URL path to OpenAPI/Swagger spec"
         required: false
         type: string
     secrets:
@@ -33,22 +34,51 @@ on:
         description: "Optional Base32 TOTP MFA secret for 'entra-browser' mode"
         required: false
 
-# Only one active fuzzing run per repo/branch at a time
+  # Enables the "Run workflow" button directly inside security-workflows Actions UI
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: "Staging URL to crawl and fuzz (e.g. https://staging.app.example.com)"
+        required: true
+        type: string
+      auth_mode:
+        description: "Authentication strategy"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - none
+          - static
+          - entra-oidc
+          - entra-browser
+      entra_scope:
+        description: "Entra API/EasyAuth scope (only if auth_mode = entra-oidc)"
+        required: false
+        type: string
+      target_repo:
+        description: "Optional app repo to check for OpenAPI specs (e.g. your-org/orders-api)"
+        required: false
+        type: string
+      openapi_path:
+        description: "Optional file path or URL endpoint to OpenAPI spec (e.g. docs/openapi.json or /v3/api-docs)"
+        required: false
+        type: string
+
 concurrency:
-  group: dast-deep-fuzz-${{ github.repository }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: dast-deep-fuzz-${{ github.repository }}-${{ github.ref }}-${{ inputs.target_url || 'default' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
   contents: read
   security-events: write
-  id-token: write # Required by resolve-auth when auth_mode == 'entra-oidc'
+  id-token: write
 
 jobs:
   discover-and-fuzz:
     name: Discovery & Active Fuzzing
-    if: github.repository != 'your-org/security-workflows'
+    if: github.repository != 'your-org/security-workflows' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest # Swap to internal runner group if staging sits on a private VPC
-    timeout-minutes: 25    # Hard ceiling against runaway crawls
+    timeout-minutes: 25
 
     env:
       RESOLVED_URL: ${{ inputs.target_url || vars.DAST_TARGET_URL }}
@@ -57,8 +87,12 @@ jobs:
       RESOLVED_OPENAPI: ${{ inputs.openapi_path || vars.DAST_OPENAPI_PATH }}
 
     steps:
-      - name: Checkout caller repository (for OpenAPI spec & custom templates)
+      - name: Checkout target repository (Caller or specified target_repo)
+        if: github.event_name != 'workflow_dispatch' || inputs.target_repo != ''
         uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.target_repo || github.repository }}
+          token: ${{ secrets.ORG_REPO_READ_TOKEN || github.token }}
 
       - name: Validate staging target reachability
         id: config
@@ -99,9 +133,21 @@ jobs:
           ACTIVE_HEADER: ${{ steps.auth.outputs.auth_header }}
         run: |
           SPEC_FILE=""
+          CURL_AUTH=()
+          [ -n "$ACTIVE_HEADER" ] && CURL_AUTH=(-H "$ACTIVE_HEADER")
+          BASE="${RESOLVED_URL%/}"
 
-          # Tier 1: Check explicit openapi_path or standard repo filenames
-          if [ -n "$RESOLVED_OPENAPI" ] && [ -f "$RESOLVED_OPENAPI" ]; then
+          # Tier 1a: If openapi_path starts with '/' or 'http', fetch it live over HTTP
+          if [[ "$RESOLVED_OPENAPI" == /* ]] || [[ "$RESOLVED_OPENAPI" == http* ]]; then
+            PROBE_URL="$RESOLVED_OPENAPI"
+            [[ "$RESOLVED_OPENAPI" == /* ]] && PROBE_URL="${BASE}${RESOLVED_OPENAPI}"
+            HTTP_CODE=$(curl -sk "${CURL_AUTH[@]}" --max-time 5 -o /tmp/explicit-spec.json -w "%{http_code}" "$PROBE_URL" || echo "000")
+            if [ "$HTTP_CODE" = "200" ]; then
+              cp /tmp/explicit-spec.json discovered-openapi.json
+              SPEC_FILE="discovered-openapi.json"
+            fi
+          # Tier 1b: Check explicit repo file path or common repo filenames
+          elif [ -n "$RESOLVED_OPENAPI" ] && [ -f "$RESOLVED_OPENAPI" ]; then
             SPEC_FILE="$RESOLVED_OPENAPI"
           else
             for candidate in openapi.json openapi.yaml openapi.yml swagger.json swagger.yaml docs/openapi.json docs/openapi.yaml; do
@@ -114,10 +160,6 @@ jobs:
 
           # Tier 2: Probe live staging URL for exposed OpenAPI endpoints
           if [ -z "$SPEC_FILE" ]; then
-            CURL_AUTH=()
-            [ -n "$ACTIVE_HEADER" ] && CURL_AUTH=(-H "$ACTIVE_HEADER")
-            BASE="${RESOLVED_URL%/}"
-
             for endpoint in "/openapi.json" "/swagger.json" "/v3/api-docs" "/api/openapi.json"; do
               HTTP_CODE=$(curl -sk "${CURL_AUTH[@]}" --max-time 5 -o /tmp/probed-spec.json -w "%{http_code}" "${BASE}${endpoint}" || echo "000")
               if [ "$HTTP_CODE" = "200" ] && grep -Eq '"(openapi|swagger)"' /tmp/probed-spec.json 2>/dev/null; then
@@ -228,6 +270,7 @@ jobs:
             echo "### Deep DAST Discovery & Fuzzing Telemetry"
             echo "| Metric | Value |"
             echo "| :--- | :--- |"
+            echo "| **Trigger** | \`${{ github.event_name }}\` |"
             echo "| **Target** | \`$RESOLVED_URL\` |"
             echo "| **Auth Strategy** | \`$RESOLVED_AUTH_MODE\` |"
             echo "| **Discovery Engine** | \`$DISC_MODE\` (\`$INPUT_FILE\`) |"
