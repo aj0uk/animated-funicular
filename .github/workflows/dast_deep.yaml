@@ -1,0 +1,245 @@
+name: Central DAST Discovery & Fuzzing
+
+on:
+  workflow_call:
+    inputs:
+      target_url:
+        description: "Staging URL to crawl and fuzz (overrides vars.DAST_TARGET_URL)"
+        required: false
+        type: string
+      auth_mode:
+        description: "Auth strategy: none | static | entra-oidc | entra-browser"
+        required: false
+        type: string
+      entra_scope:
+        description: "Entra API/EasyAuth scope (e.g. api://my-app/.default) for entra-oidc"
+        required: false
+        type: string
+      openapi_path:
+        description: "Optional repo path to OpenAPI/Swagger spec (skips Katana crawl)"
+        required: false
+        type: string
+    secrets:
+      static_auth_header:
+        description: "Full header for 'static' mode (e.g. 'Authorization: Bearer xxx')"
+        required: false
+      entra_browser_user:
+        description: "Test user UPN for 'entra-browser' mode"
+        required: false
+      entra_browser_pass:
+        description: "Test user password for 'entra-browser' mode"
+        required: false
+      entra_browser_totp_secret:
+        description: "Optional Base32 TOTP MFA secret for 'entra-browser' mode"
+        required: false
+
+# Only one active fuzzing run per repo/branch at a time
+concurrency:
+  group: dast-deep-fuzz-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  security-events: write
+  id-token: write # Required by resolve-auth when auth_mode == 'entra-oidc'
+
+jobs:
+  discover-and-fuzz:
+    name: Discovery & Active Fuzzing
+    if: github.repository != 'your-org/security-workflows'
+    runs-on: ubuntu-latest # Swap to internal runner group if staging sits on a private VPC
+    timeout-minutes: 25    # Hard ceiling against runaway crawls
+
+    env:
+      RESOLVED_URL: ${{ inputs.target_url || vars.DAST_TARGET_URL }}
+      RESOLVED_AUTH_MODE: ${{ inputs.auth_mode || vars.DAST_AUTH_MODE || 'none' }}
+      RESOLVED_ENTRA_SCOPE: ${{ inputs.entra_scope || vars.DAST_ENTRA_SCOPE }}
+      RESOLVED_OPENAPI: ${{ inputs.openapi_path || vars.DAST_OPENAPI_PATH }}
+
+    steps:
+      - name: Checkout caller repository (for OpenAPI spec & custom templates)
+        uses: actions/checkout@v4
+
+      - name: Validate staging target reachability
+        id: config
+        run: |
+          if [ -z "$RESOLVED_URL" ]; then
+            echo "::warning::DAST_TARGET_URL is not set. Skipping deep fuzzing."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          STATUS=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 10 "$RESOLVED_URL" || echo "000")
+          if [ "$STATUS" = "000" ] || [ "$STATUS" = "502" ] || [ "$STATUS" = "503" ]; then
+            echo "::warning::Target $RESOLVED_URL unreachable (HTTP $STATUS). Skipping deep fuzzing."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Authentication & Verify IdP Pre-Flight
+        id: auth
+        if: steps.config.outputs.ready == 'true'
+        uses: your-org/security-workflows/.github/actions/resolve-auth@v1
+        with:
+          target_url: ${{ env.RESOLVED_URL }}
+          auth_mode: ${{ env.RESOLVED_AUTH_MODE }}
+          entra_client_id: ${{ vars.ORG_DAST_ENTRA_CLIENT_ID }}
+          entra_tenant_id: ${{ vars.ORG_DAST_ENTRA_TENANT_ID }}
+          entra_scope: ${{ env.RESOLVED_ENTRA_SCOPE }}
+          static_auth_header: ${{ secrets.static_auth_header || secrets.DAST_AUTH_HEADER }}
+          entra_browser_user: ${{ secrets.entra_browser_user || secrets.DAST_ENTRA_USER }}
+          entra_browser_pass: ${{ secrets.entra_browser_pass || secrets.DAST_ENTRA_PASS }}
+          entra_browser_totp_secret: ${{ secrets.entra_browser_totp_secret || secrets.DAST_ENTRA_TOTP }}
+
+      - name: Discover Attack Surface (OpenAPI or Katana Crawl)
+        id: discovery
+        if: steps.auth.outputs.auth_valid == 'true'
+        env:
+          ACTIVE_HEADER: ${{ steps.auth.outputs.auth_header }}
+        run: |
+          SPEC_FILE=""
+
+          # Tier 1: Check explicit openapi_path or standard repo filenames
+          if [ -n "$RESOLVED_OPENAPI" ] && [ -f "$RESOLVED_OPENAPI" ]; then
+            SPEC_FILE="$RESOLVED_OPENAPI"
+          else
+            for candidate in openapi.json openapi.yaml openapi.yml swagger.json swagger.yaml docs/openapi.json docs/openapi.yaml; do
+              if [ -f "$candidate" ]; then
+                SPEC_FILE="$candidate"
+                break
+              fi
+            done
+          fi
+
+          # Tier 2: Probe live staging URL for exposed OpenAPI endpoints
+          if [ -z "$SPEC_FILE" ]; then
+            CURL_AUTH=()
+            [ -n "$ACTIVE_HEADER" ] && CURL_AUTH=(-H "$ACTIVE_HEADER")
+            BASE="${RESOLVED_URL%/}"
+
+            for endpoint in "/openapi.json" "/swagger.json" "/v3/api-docs" "/api/openapi.json"; do
+              HTTP_CODE=$(curl -sk "${CURL_AUTH[@]}" --max-time 5 -o /tmp/probed-spec.json -w "%{http_code}" "${BASE}${endpoint}" || echo "000")
+              if [ "$HTTP_CODE" = "200" ] && grep -Eq '"(openapi|swagger)"' /tmp/probed-spec.json 2>/dev/null; then
+                cp /tmp/probed-spec.json discovered-openapi.json
+                SPEC_FILE="discovered-openapi.json"
+                echo "Discovered live OpenAPI spec at ${BASE}${endpoint}"
+                break
+              fi
+            done
+          fi
+
+          # Branch A: OpenAPI Found -> Skip Katana
+          if [ -n "$SPEC_FILE" ]; then
+            echo "mode=openapi" >> "$GITHUB_OUTPUT"
+            echo "input_file=$SPEC_FILE" >> "$GITHUB_OUTPUT"
+            ROUTE_COUNT=$(grep -Ec '^\s*"/[^"]+":|^\s*/[^:]+:' "$SPEC_FILE" || echo "1")
+            echo "route_count=$ROUTE_COUNT" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Branch B: Web App / SPA -> Run Katana Headless Discovery
+          echo "No OpenAPI spec found. Running Katana discovery against $RESOLVED_URL..."
+          KATANA_AUTH=()
+          [ -n "$ACTIVE_HEADER" ] && KATANA_AUTH=(-H "$ACTIVE_HEADER")
+          TARGET_HOST=$(echo "$RESOLVED_URL" | sed -E 's|^https?://([^/:]+).*|\1|')
+
+          docker run --rm \
+            -v "$PWD:/work" \
+            projectdiscovery/katana:latest \
+            -u "$RESOLVED_URL" \
+            "${KATANA_AUTH[@]}" \
+            -hl -no-sandbox \
+            -jc -aff -kf \
+            -d 3 \
+            -c 10 -rl 30 \
+            -cs "$TARGET_HOST" \
+            -cos '(logout|signout|log-out|delete|destroy|remove|password-reset|forgot-password|webhook|unsubscribe)' \
+            -jsonl -o /work/crawled-endpoints.jsonl
+
+          COUNT=0
+          [ -s crawled-endpoints.jsonl ] && COUNT=$(wc -l < crawled-endpoints.jsonl | tr -d ' ')
+          echo "mode=katana" >> "$GITHUB_OUTPUT"
+          echo "input_file=crawled-endpoints.jsonl" >> "$GITHUB_OUTPUT"
+          echo "route_count=$COUNT" >> "$GITHUB_OUTPUT"
+
+      - name: Install Nuclei CLI
+        if: steps.auth.outputs.auth_valid == 'true'
+        uses: projectdiscovery/nuclei-action@v3
+        with:
+          version: v3.10.0
+          install-only: true
+          cache: true
+
+      - name: Run Active Nuclei DAST Fuzzing
+        if: steps.auth.outputs.auth_valid == 'true'
+        env:
+          ACTIVE_HEADER: ${{ steps.auth.outputs.auth_header }}
+          DISC_MODE: ${{ steps.discovery.outputs.mode }}
+          INPUT_FILE: ${{ steps.discovery.outputs.input_file }}
+          ROUTE_COUNT: ${{ steps.discovery.outputs.route_count }}
+        run: |
+          START_TS=$(date +%s)
+
+          AUTH_ARGS=()
+          [ -n "$ACTIVE_HEADER" ] && AUTH_ARGS=(-H "$ACTIVE_HEADER")
+
+          CUSTOM_ARGS=()
+          [ -d ".nuclei-templates" ] && CUSTOM_ARGS=(-t .nuclei-templates/)
+
+          if [ "$DISC_MODE" = "openapi" ]; then
+            nuclei -l "$INPUT_FILE" -im openapi \
+              -V "BaseURL=$RESOLVED_URL" \
+              -u "$RESOLVED_URL" \
+              -dast -ni \
+              -severity critical,high,medium \
+              "${CUSTOM_ARGS[@]}" \
+              "${AUTH_ARGS[@]}" \
+              -rl 20 -c 10 -timeout 7 -retries 1 -omit-raw \
+              -sarif-export nuclei-deep.sarif \
+              -jsonl -o findings-deep.jsonl
+
+          elif [ -s "$INPUT_FILE" ]; then
+            nuclei -l "$INPUT_FILE" -im jsonl \
+              -dast -ni \
+              -severity critical,high,medium \
+              "${CUSTOM_ARGS[@]}" \
+              "${AUTH_ARGS[@]}" \
+              -rl 20 -c 10 -timeout 7 -retries 1 -omit-raw \
+              -sarif-export nuclei-deep.sarif \
+              -jsonl -o findings-deep.jsonl
+          else
+            echo "::warning::Katana discovered 0 crawlable routes; falling back to root CVE/misconfig scan."
+            nuclei -u "$RESOLVED_URL" \
+              -ni -severity critical,high,medium \
+              "${CUSTOM_ARGS[@]}" \
+              "${AUTH_ARGS[@]}" \
+              -rl 20 -omit-raw \
+              -sarif-export nuclei-deep.sarif \
+              -jsonl -o findings-deep.jsonl
+          fi
+
+          END_TS=$(date +%s)
+          DURATION=$((END_TS - START_TS))
+          FINDING_COUNT=0
+          [ -s findings-deep.jsonl ] && FINDING_COUNT=$(wc -l < findings-deep.jsonl | tr -d ' ')
+
+          {
+            echo "### Deep DAST Discovery & Fuzzing Telemetry"
+            echo "| Metric | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Target** | \`$RESOLVED_URL\` |"
+            echo "| **Auth Strategy** | \`$RESOLVED_AUTH_MODE\` |"
+            echo "| **Discovery Engine** | \`$DISC_MODE\` (\`$INPUT_FILE\`) |"
+            echo "| **Discovered Routes / Specs** | **${ROUTE_COUNT}** |"
+            echo "| **Fuzzing Duration** | ${DURATION}s |"
+            echo "| **Findings (Crit/High/Med)** | **${FINDING_COUNT}** |"
+            echo "| **External OAST (\`Interactsh\`)** | Disabled (\`-ni\`) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Deep DAST SARIF to GitHub Security Tab
+        if: always() && hashFiles('nuclei-deep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: nuclei-deep.sarif
+          category: nuclei-dast-deep-fuzz
